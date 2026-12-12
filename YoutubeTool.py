@@ -12,7 +12,7 @@ import requests
 from PIL import Image
 from yt_dlp import YoutubeDL
 
-CURRENT_VERSION = "0.0.6"
+CURRENT_VERSION = "0.0.7"
 LICENSE_KEY = "LICENSE-001"
 
 UPDATE_CHECK_URL = "https://raw.githubusercontent.com/ThoCon199/MakeByThoCon/main/tool_update.json"
@@ -279,7 +279,7 @@ def download_video(video_url, log_callback, download_format):
 
     if download_format == "mp4":
         ydl_opts.update({
-            "format": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
+            'format': '(bestvideo[height<=360][vcodec^=avc1]/best[height<=360])[ext=mp4]+bestaudio[ext=m4a]/bestaudio',
             "merge_output_format": "mp4",
         })
     else:

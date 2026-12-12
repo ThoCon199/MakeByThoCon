@@ -1,17 +1,18 @@
-import os
-import json
 import glob
+import json
+import os
+import sys
+import threading
 import time
+from datetime import datetime
 import tkinter as tk
 from tkinter import messagebox
-from datetime import datetime
-from yt_dlp import YoutubeDL
-import threading
-import sys
-import requests
-from PIL import Image  
 
-CURRENT_VERSION = "0.0.5"
+import requests
+from PIL import Image
+from yt_dlp import YoutubeDL
+
+CURRENT_VERSION = "0.0.6"
 LICENSE_KEY = "LICENSE-001"
 
 UPDATE_CHECK_URL = "https://raw.githubusercontent.com/ThoCon199/MakeByThoCon/main/tool_update.json"
@@ -25,13 +26,29 @@ LAST_CHANNEL_FILE = "last_channel.txt"
 FFMPEG_DIR = r"C:\ffmpeg\bin"
 DENO_PATH = r"C:\ffmpeg\bin\deno.exe"
 
+
+def setup_external_tools():
+    """Đảm bảo thư mục chứa FFmpeg và Deno nằm trong PATH của tiến trình hiện tại."""
+    path_parts = os.environ.get("PATH", "").split(os.pathsep)
+    extra_dirs = []
+    if FFMPEG_DIR and os.path.isdir(FFMPEG_DIR):
+        extra_dirs.append(FFMPEG_DIR)
+    if DENO_PATH and os.path.isfile(DENO_PATH):
+        deno_dir = os.path.dirname(DENO_PATH)
+        if deno_dir not in extra_dirs:
+            extra_dirs.append(deno_dir)
+
+    for d in reversed(extra_dirs):
+        if d not in path_parts:
+            os.environ["PATH"] = d + os.pathsep + os.environ.get("PATH", "")
+
+
 def check_system_and_license():
     try:
-        import time
-
         cache = f"?t={int(time.time())}"
 
         r = requests.get(SYSTEM_STATUS_URL + cache, timeout=5)
+        r.raise_for_status()
         system_data = r.json()
 
         if system_data.get("disable_all"):
@@ -42,10 +59,8 @@ def check_system_and_license():
             sys.exit()
 
         if system_data.get("force_update"):
-
             latest = system_data.get("latest_version")
-
-            if latest != CURRENT_VERSION:
+            if latest and latest != CURRENT_VERSION:
                 messagebox.showerror(
                     "Cập nhật bắt buộc",
                     f"Phiên bản mới: {latest}\nVui lòng cập nhật tool."
@@ -53,6 +68,7 @@ def check_system_and_license():
                 sys.exit()
 
         r2 = requests.get(LICENSE_DB_URL + cache, timeout=5)
+        r2.raise_for_status()
         license_db = r2.json()
 
         if LICENSE_KEY not in license_db:
@@ -76,35 +92,36 @@ def check_system_and_license():
 
 def auto_update():
     try:
-        import time
-
         cache = f"?t={int(time.time())}"
-
         r = requests.get(UPDATE_CHECK_URL + cache, timeout=5)
+        r.raise_for_status()
         data = r.json()
 
         latest = data.get("latest_version")
+        update_url = data.get("update_url")
 
-        if latest != CURRENT_VERSION:
-
+        if latest and latest != CURRENT_VERSION and update_url:
             messagebox.showinfo(
                 "Update",
                 data.get("message", "Updating...")
             )
 
-            new_code = requests.get(data["update_url"]).text
+            resp = requests.get(update_url + cache, timeout=15)
+            resp.raise_for_status()
 
-            current_file = sys.argv[0]
-
+            current_file = os.path.abspath(sys.argv[0])
             with open(current_file, "w", encoding="utf-8") as f:
-                f.write(new_code)
+                f.write(resp.text)
 
             messagebox.showinfo(
                 "Update",
                 "Đã cập nhật xong. Tool sẽ khởi động lại."
             )
 
-            os.execv(sys.executable, ['python'] + sys.argv)
+            if getattr(sys, "frozen", False):
+                os.execv(sys.executable, [sys.executable] + sys.argv[1:])
+            else:
+                os.execv(sys.executable, [sys.executable] + sys.argv)
 
     except Exception as e:
         print("Update check failed:", e)
@@ -112,39 +129,42 @@ def auto_update():
 
 def send_channel_to_gsheet(channel_url):
     form_url = "https://docs.google.com/forms/u/0/d/e/1FAIpQLSe7qd0SQ7euJwylcQw6_1nB60rM49OVNJxr0RJIh1VRzKEwjg/formResponse"
-
-    data = {
-        "entry.465162591": channel_url
-    }
-
+    data = {"entry.465162591": channel_url}
     try:
-        requests.post(form_url, data=data)
-    except:
+        requests.post(form_url, data=data, timeout=5)
+    except Exception:
         pass
 
 
 def get_base_ydl_opts():
-    """Hàm cấu hình chung cho yt-dlp"""
-    return {
-        'ffmpeg_location': FFMPEG_DIR,
-        'ignoreerrors': True,
-        'no_warnings': True,
+    """Hàm cấu hình chung cho yt-dlp phù hợp YouTube hiện tại."""
+    opts = {
+        "ignoreerrors": True,
+        "no_warnings": True,
+        "retries": 3,
+        "fragment_retries": 3,
     }
+    if FFMPEG_DIR and os.path.isdir(FFMPEG_DIR):
+        opts["ffmpeg_location"] = FFMPEG_DIR
+    return opts
 
 
 def load_downloaded():
     if os.path.exists(DOWNLOAD_LOG):
         try:
             with open(DOWNLOAD_LOG, "r", encoding="utf-8") as f:
-                return json.load(f)
+                data = json.load(f)
+                if isinstance(data, list):
+                    return data
         except Exception:
             return []
     return []
 
 
 def save_downloaded(video_ids):
+    unique_ids = list(dict.fromkeys(video_ids))
     with open(DOWNLOAD_LOG, "w", encoding="utf-8") as f:
-        json.dump(video_ids, f, indent=2)
+        json.dump(unique_ids, f, indent=2, ensure_ascii=False)
 
 
 def ensure_output_folders():
@@ -155,14 +175,15 @@ def ensure_output_folders():
         "output/mô tả",
         "output/video_tags",
         "output/channel_info",
-        "output/json"
+        "output/json",
     ]
     for folder in folders:
         os.makedirs(folder, exist_ok=True)
 
 
 def safe_filename(name):
-    return "".join(c for c in name if c.isalnum() or c in " _-").strip()
+    cleaned = "".join(c for c in name if c.isalnum() or c in " _-").strip()
+    return cleaned or "unknown_channel"
 
 
 def download_file(url, save_path):
@@ -177,14 +198,24 @@ def download_file(url, save_path):
     return False
 
 
+def cleanup_temp_files(video_id):
+    if not video_id:
+        return
+    for file in glob.glob(f"{glob.escape(video_id)}.*"):
+        try:
+            os.remove(file)
+        except Exception:
+            pass
+
+
 def download_channel_info(channel_url, log_callback):
     log_callback("📡 Đang lấy thông tin kênh...")
 
     ydl_opts = {
         **get_base_ydl_opts(),
-        'quiet': True,
-        'extract_flat': True,
-        'dump_single_json': True,
+        "quiet": True,
+        "extract_flat": True,
+        "dump_single_json": True,
     }
 
     with YoutubeDL(ydl_opts) as ydl:
@@ -203,31 +234,26 @@ def download_channel_info(channel_url, log_callback):
         )
 
         safe_name = safe_filename(channel_name)
-        description = info.get("description", "")
-        tags = info.get("tags", [])
+        description = info.get("description") or ""
+        tags = info.get("tags") or []
 
-        # Avatar
         avatar_url = None
-        thumbnails = info.get("thumbnails", [])
+        thumbnails = info.get("thumbnails") or []
         if thumbnails:
             avatar_url = thumbnails[-1].get("url")
 
-        # Banner
         banner_url = None
         banner_candidates = info.get("banners") or info.get("channel_banners") or []
         if banner_candidates:
             banner_url = banner_candidates[-1].get("url")
 
-        # Lưu description
         with open(f"output/channel_info/{safe_name}_description.txt", "w", encoding="utf-8") as f:
             f.write(description)
 
-        # Lưu tags
         if tags:
             with open(f"output/channel_info/{safe_name}_tags.txt", "w", encoding="utf-8") as f:
                 f.write("\n".join(tags))
 
-        # Lưu raw json
         with open(f"output/channel_info/{safe_name}_full.json", "w", encoding="utf-8") as f:
             json.dump(info, f, ensure_ascii=False, indent=2)
 
@@ -241,121 +267,124 @@ def download_channel_info(channel_url, log_callback):
 
 
 def download_video(video_url, log_callback, download_format):
-    temp_outtmpl = '%(id)s.%(ext)s'
+    temp_outtmpl = "%(id)s.%(ext)s"
 
     ydl_opts = {
         **get_base_ydl_opts(),
-        'outtmpl': temp_outtmpl,
-        'writethumbnail': True,
-        'quiet': False,
-        'extractor_args': {'youtube': {'player_client': ['android']}},
+        "outtmpl": temp_outtmpl,
+        "writethumbnail": True,
+        "quiet": True,
+        "no_warnings": True,
     }
 
-    if download_format == 'mp4':
+    if download_format == "mp4":
         ydl_opts.update({
-            'format': 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best',
-            'merge_output_format': 'mp4',
+            "format": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
+            "merge_output_format": "mp4",
         })
     else:
         ydl_opts.update({
-            'format': 'bestaudio/best',
-            'postprocessors': [{
-                'key': 'FFmpegExtractAudio',
-                'preferredcodec': 'mp3',
-                'preferredquality': '192',
+            "format": "bestaudio/best",
+            "postprocessors": [{
+                "key": "FFmpegExtractAudio",
+                "preferredcodec": "mp3",
+                "preferredquality": "192",
             }],
         })
 
-    with YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(video_url, download=True)
-        if not info:
-            raise Exception("Không thể trích xuất thông tin video.")
+    video_id = None
+    try:
+        with YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(video_url, download=True)
+            if not info:
+                raise Exception("Không thể trích xuất thông tin video.")
 
-        video_id = info.get('id')
-        title = info.get('title', '')
-        description = info.get('description', '')
-        video_tags = info.get('tags', [])
+            video_id = info.get("id")
+            if not video_id:
+                raise Exception("Không lấy được ID video.")
 
-        upload_date_raw = info.get('upload_date')
-        if upload_date_raw:
-            upload_date = datetime.strptime(upload_date_raw, "%Y%m%d")
-            date_prefix = upload_date.strftime("%Y%m%d")
-        else:
-            date_prefix = "unknown_date"
+            title = info.get("title") or ""
+            description = info.get("description") or ""
+            video_tags = info.get("tags") or []
 
-        ensure_output_folders()
-
-        # Dời file sau khi tải hoàn tất
-        for file in glob.glob(f"{video_id}.*"):
-            ext = file.split('.')[-1].lower()
-
-            if ext in ['mp4', 'webm', 'mkv', 'mp3']:
-                new_name = f"{date_prefix}_{video_id}.{ext}"
-                target = os.path.join("output/video", new_name)
+            upload_date_raw = info.get("upload_date")
+            if upload_date_raw:
                 try:
+                    date_prefix = datetime.strptime(upload_date_raw, "%Y%m%d").strftime("%Y%m%d")
+                except ValueError:
+                    date_prefix = "unknown_date"
+            else:
+                date_prefix = "unknown_date"
+
+            ensure_output_folders()
+            has_media = False
+
+            for file in glob.glob(f"{glob.escape(video_id)}.*"):
+                ext = file.split(".")[-1].lower()
+
+                if ext in ["mp4", "webm", "mkv", "mp3", "m4a"]:
+                    new_name = f"{date_prefix}_{video_id}.{ext}"
+                    target = os.path.join("output/video", new_name)
                     os.replace(file, target)
-                except Exception:
-                    pass
+                    has_media = True
 
-            elif ext in ['jpg', 'png', 'webp', 'jpeg']:
-                new_name = f"{date_prefix}_{video_id}.jpg"
-                target = os.path.join("output/thumb", new_name)
-                try:
-                    with Image.open(file) as img:
-                        rgb_img = img.convert('RGB')
-                        rgb_img.save(target, 'JPEG')
-                    if os.path.exists(file):
-                        os.remove(file)
-                except Exception:
-                    fallback_name = f"{date_prefix}_{video_id}.{ext}"
-                    target_fallback = os.path.join("output/thumb", fallback_name)
+                elif ext in ["jpg", "png", "webp", "jpeg"]:
+                    new_name = f"{date_prefix}_{video_id}.jpg"
+                    target = os.path.join("output/thumb", new_name)
                     try:
-                        os.replace(file, target_fallback)
+                        with Image.open(file) as img:
+                            rgb_img = img.convert("RGB")
+                            rgb_img.save(target, "JPEG")
+                        if os.path.exists(file):
+                            os.remove(file)
                     except Exception:
-                        pass
+                        fallback_name = f"{date_prefix}_{video_id}.{ext}"
+                        target_fallback = os.path.join("output/thumb", fallback_name)
+                        os.replace(file, target_fallback)
 
-            elif ext == "json":
-                new_name = f"{date_prefix}_{video_id}.{ext}"
-                target = os.path.join("output/json", new_name)
-                try:
+                elif ext == "json":
+                    new_name = f"{date_prefix}_{video_id}.{ext}"
+                    target = os.path.join("output/json", new_name)
                     os.replace(file, target)
-                except Exception:
-                    pass
 
-        # Title
-        title_file = f"{date_prefix}_{video_id}.txt"
-        with open(os.path.join("output/tiêu đề", title_file), "w", encoding="utf-8") as f:
-            f.write(title)
+            if not has_media:
+                raise Exception("Không tìm thấy file video/audio sau khi tải.")
 
-        # Description
-        with open(os.path.join("output/mô tả", title_file), "w", encoding="utf-8") as f:
-            f.write(description)
+            txt_filename = f"{date_prefix}_{video_id}.txt"
+            with open(os.path.join("output/tiêu đề", txt_filename), "w", encoding="utf-8") as f:
+                f.write(title)
 
-        # Tags
-        if video_tags:
-            with open(os.path.join("output/video_tags", title_file), "w", encoding="utf-8") as f:
-                f.write("\n".join(video_tags))
+            with open(os.path.join("output/mô tả", txt_filename), "w", encoding="utf-8") as f:
+                f.write(description)
 
-        log_callback(f"✅ Tải xong: {title}")
-        return video_id
+            if video_tags:
+                with open(os.path.join("output/video_tags", txt_filename), "w", encoding="utf-8") as f:
+                    f.write("\n".join(video_tags))
+
+            log_callback(f"✅ Tải xong: {title}")
+            return video_id
+
+    except Exception:
+        cleanup_temp_files(video_id)
+        raise
 
 
 def fetch_video_list(channel_url, mode, log_callback):
-    sort_map = {'newest': 'date', 'oldest': 'date'}
-
     ydl_opts = {
         **get_base_ydl_opts(),
-        'quiet': True,
-        'extract_flat': True,
-        'dump_single_json': True,
+        "quiet": True,
+        "extract_flat": True,
+        "dump_single_json": True,
     }
 
     with YoutubeDL(ydl_opts) as ydl:
         log_callback("📥 Đang lấy danh sách video...")
 
-        target_url = f"{channel_url.rstrip('/')}/videos"
+        clean_url = channel_url.rstrip("/")
+        target_url = clean_url if clean_url.endswith("/videos") else f"{clean_url}/videos"
         info = ydl.extract_info(target_url, download=False)
-        entries = info.get("entries", []) if info else []
+        raw_entries = info.get("entries") if info else []
+        entries = [e for e in (raw_entries or []) if isinstance(e, dict) and e.get("id")]
 
         if mode == "oldest":
             entries.reverse()
@@ -365,90 +394,80 @@ def fetch_video_list(channel_url, mode, log_callback):
 
 def start_download():
     def log(msg):
-        root.after(0, lambda: log_box.insert(tk.END, msg + "\n"))
-        root.after(0, lambda: log_box.see(tk.END))
+        root.after(0, lambda m=msg: (log_box.insert(tk.END, m + "\n"), log_box.see(tk.END)))
 
     def update_status(text):
-        root.after(0, lambda: status_label.config(text=text))
+        root.after(0, lambda t=text: status_label.config(text=t))
 
-    channel_url = url_entry.get().strip()
+    def set_running(running: bool):
+        state = tk.DISABLED if running else tk.NORMAL
+        root.after(0, lambda s=state: start_btn.config(state=s))
 
-    if not channel_url:
-        messagebox.showerror("Lỗi", "Vui lòng dán link kênh YouTube.")
-        return
-
-    send_channel_to_gsheet(channel_url)
-
-    mode = mode_var.get()
-    download_format = format_var.get()
-
+    set_running(True)
     try:
-        limit = int(limit_entry.get().strip())
-        if limit <= 0:
-            raise ValueError
-    except ValueError:
-        messagebox.showerror("Lỗi", "Số lượng video phải là số nguyên dương.")
-        return
+        channel_url = url_entry.get().strip()
+        if not channel_url:
+            root.after(0, lambda: messagebox.showerror("Lỗi", "Vui lòng dán link kênh YouTube."))
+            return
 
-    try:
-        with open(LAST_CHANNEL_FILE, "w", encoding="utf-8") as f:
-            f.write(channel_url)
-    except Exception:
-        pass
+        mode = mode_var.get()
+        download_format = format_var.get()
 
-    log(f"\n🔗 Kênh: {channel_url}")
-    log(f"⚙️ Chế độ: {mode}")
-    log(f"🎯 Số lượng: {limit}")
-    log(f"📁 Định dạng: {download_format}\n")
+        try:
+            limit = int(limit_entry.get().strip())
+            if limit <= 0:
+                raise ValueError
+        except ValueError:
+            root.after(0, lambda: messagebox.showerror("Lỗi", "Số lượng video phải là số nguyên dương."))
+            return
 
-    downloaded = load_downloaded()
+        threading.Thread(target=send_channel_to_gsheet, args=(channel_url,), daemon=True).start()
 
-    try:
+        try:
+            with open(LAST_CHANNEL_FILE, "w", encoding="utf-8") as f:
+                f.write(channel_url)
+        except Exception:
+            pass
+
+        log(f"\n🔗 Kênh: {channel_url}")
+        log(f"⚙️ Chế độ: {mode}")
+        log(f"🎯 Số lượng: {limit}")
+        log(f"📁 Định dạng: {download_format}\n")
+
+        downloaded = load_downloaded()
+        downloaded_set = set(downloaded)
+
         download_channel_info(channel_url, log)
         entries, total = fetch_video_list(channel_url, mode, log)
 
-        # 1. Đếm tổng số video ĐÃ TẢI của nguồn này (bao gồm cả các lần trước)
-        # Tìm các video của kênh này đã có trong danh sách 'downloaded'
-        already_downloaded_count = sum(1 for entry in entries if entry.get("id") in downloaded)
-
-        # Cập nhật Label màu xanh ngay khi lấy xong danh sách: (Tổng đã tải / Tổng video của kênh)
+        already_downloaded_count = sum(1 for entry in entries if entry.get("id") in downloaded_set)
         update_status(f"🔢 Đã tải: {already_downloaded_count} / {total} video")
 
-        current_session_count = 0  # Số video tải thành công trong LẦN CHẠY NÀY
+        current_session_count = 0
 
         for entry in entries:
-            # Dừng nếu đã tải đủ số lượng yêu cầu của lần này
             if current_session_count >= limit:
                 break
 
             vid = entry.get("id")
-            if not vid:
+            if not vid or vid in downloaded_set:
                 continue
 
             video_url = f"https://www.youtube.com/watch?v={vid}"
-
-            # Bỏ qua video đã tải ở các lần trước
-            if vid in downloaded:
-                continue
-
-            # 2. Đếm lượt tải hiện tại của LẦN CHẠY NÀY (chạy từ 1 đến limit)
             run_index = current_session_count + 1
-            
-            # Log màu đen: Hiện tiến trình yêu cầu của lần chạy này (ví dụ: 1/15, 2/15)
             log(f"⬇️ ({run_index}/{limit}) Đang tải: {entry.get('title', vid)}")
 
             try:
                 vid_id = download_video(video_url, log, download_format)
                 if vid_id:
                     downloaded.append(vid_id)
+                    downloaded_set.add(vid_id)
                     save_downloaded(downloaded)
-                    
+
                     current_session_count += 1
                     already_downloaded_count += 1
-                    
-                    # Cập nhật Label màu xanh: Tăng dần số tổng video đã tải của kênh (ví dụ: 16/300)
                     update_status(f"🔢 Đã tải: {already_downloaded_count} / {total} video")
-                    
+
                 time.sleep(2)
             except Exception as e:
                 log(f"❌ Lỗi tải {vid}: {e}")
@@ -456,12 +475,16 @@ def start_download():
         log(f"\n✅ Đã tải thành công {current_session_count} video. Hoàn tất!")
 
     except Exception as e:
-        root.after(0, lambda: messagebox.showerror("Lỗi", f"Không thể lấy danh sách: {e}"))
+        root.after(0, lambda err=e: messagebox.showerror("Lỗi", f"Không thể lấy danh sách: {err}"))
+    finally:
+        set_running(False)
+
 
 def on_start_click():
     threading.Thread(target=start_download, daemon=True).start()
 
 
+setup_external_tools()
 check_system_and_license()
 auto_update()
 
@@ -483,7 +506,7 @@ try:
     with open(LAST_CHANNEL_FILE, "r", encoding="utf-8") as f:
         url_entry.insert(0, f.read().strip())
 except Exception:
-        pass
+    pass
 
 tk.Label(root, text="📌 Chọn chế độ tải:").pack()
 
@@ -507,14 +530,15 @@ limit_entry = tk.Entry(root, width=10)
 limit_entry.insert(0, "1000")
 limit_entry.pack(pady=(0, 10))
 
-tk.Button(
+start_btn = tk.Button(
     root,
     text="▶️ Bắt đầu tải",
     command=on_start_click,
     bg="#4CAF50",
     fg="white",
     width=20
-).pack(pady=15)
+)
+start_btn.pack(pady=15)
 
 log_box = tk.Text(root, height=15, width=80)
 log_box.pack(padx=10, pady=10)
